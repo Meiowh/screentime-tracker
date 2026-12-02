@@ -286,11 +286,12 @@ async def delete_event_route(request: Request) -> JSONResponse:
 async def get_timezone(request: Request) -> JSONResponse:
     """Get current timezone setting."""
     from src.db import get_setting
+    from src.config import parse_timezone_offset
     tz_name = get_setting('timezone_name', 'America/New_York')
     tz_offset = get_setting('timezone_offset', '-4')
     return JSONResponse({
         "timezone_name": tz_name,
-        "timezone_offset": int(tz_offset),
+        "timezone_offset": parse_timezone_offset(tz_offset),
         "label": get_timezone_label(),
     })
 
@@ -426,7 +427,7 @@ async def correct_session(request: Request) -> JSONResponse:
         new_start = body.get("start_ts")
         if not new_end and not new_start:
             return JSONResponse({"error": "end_ts or start_ts required"}, status_code=400)
-        from src.db import update_session_end, get_setting
+        from src.db import update_session, get_setting
         # User inputs are in local time — if no timezone info, assume current configured timezone
         has_tz = lambda s: bool(re.search(r'[+-]\d{2}:\d{2}|[+-]\d{4}|Z$|America/|Europe/|Asia/', s)) if s else True
         current_tz = get_setting('timezone_name', 'America/New_York')
@@ -434,12 +435,19 @@ async def correct_session(request: Request) -> JSONResponse:
             new_end = new_end + " " + current_tz
         if new_start and not has_tz(new_start):
             new_start = new_start + " " + current_tz
-        result = update_session_end(session_id, new_end or None)
+        new_app = body.get("app")
+        result = update_session(
+            session_id,
+            new_end_ts=new_end or None,
+            new_start_ts=new_start or None,
+            app=new_app,
+        )
         if result:
             return JSONResponse({"status": "updated", "session": {
                 "id": result["id"],
                 "app": result["app"],
-                "end_ts": str(result["end_ts"]),
+                "start_ts": str(result["start_ts"]),
+                "end_ts": str(result["end_ts"]) if result.get("end_ts") else None,
                 "duration_seconds": result["duration_seconds"],
             }})
         return JSONResponse({"error": "session not found"}, status_code=404)

@@ -187,18 +187,54 @@ def close_session(session_id: int, end_reason: str = "manual", end_ts_expr: str 
 
 def update_session_end(session_id: int, new_end_ts: str):
     """Manual correction: update a session's end_ts and recalculate duration."""
+    return update_session(session_id, new_end_ts=new_end_ts)
+
+
+def update_session(
+    session_id: int,
+    new_end_ts: str | None = None,
+    new_start_ts: str | None = None,
+    app: str | None = None,
+):
+    """Manual correction: update start and/or end (and optional app name).
+
+    Recalculates duration_seconds when an end time is present after the update.
+    Previously, the dashboard sent start_ts but only end_ts was written back.
+    """
     with get_cursor() as cur:
-        cur.execute(
-            """UPDATE sessions
-               SET end_ts = %s::timestamptz,
-                   duration_seconds = EXTRACT(EPOCH FROM (%s::timestamptz - start_ts))::int,
-                   end_reason = 'corrected'
-             WHERE id = %s
-         RETURNING *""",
-            (new_end_ts, new_end_ts, session_id),
-        )
+        cur.execute("SELECT * FROM sessions WHERE id = %s", (session_id,))
         row = cur.fetchone()
-        return dict(row) if row else None
+        if not row:
+            return None
+
+        start = new_start_ts if new_start_ts else row["start_ts"]
+        end = new_end_ts if new_end_ts else row["end_ts"]
+        app_name = app.strip() if isinstance(app, str) and app.strip() else row["app"]
+
+        if end is not None:
+            cur.execute(
+                """UPDATE sessions
+                   SET start_ts = %s::timestamptz,
+                       end_ts = %s::timestamptz,
+                       app = %s,
+                       duration_seconds = EXTRACT(EPOCH FROM (%s::timestamptz - %s::timestamptz))::int,
+                       end_reason = 'corrected'
+                 WHERE id = %s
+             RETURNING *""",
+                (start, end, app_name, end, start, session_id),
+            )
+        else:
+            cur.execute(
+                """UPDATE sessions
+                   SET start_ts = %s::timestamptz,
+                       app = %s,
+                       end_reason = 'corrected'
+                 WHERE id = %s
+             RETURNING *""",
+                (start, app_name, session_id),
+            )
+        updated = cur.fetchone()
+        return dict(updated) if updated else None
 
 
 def delete_session(session_id: int):

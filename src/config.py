@@ -24,6 +24,19 @@ _tz_cache = {"name": None, "offset": None, "expires": 0}
 _TZ_CACHE_TTL = 60  # refresh from DB every 60 seconds
 
 
+def parse_timezone_offset(value, default: int | float = -4) -> int | float:
+    """Parse a UTC offset. Accepts whole hours and half-hour zones like 5.5."""
+    if value is None or value == "":
+        return default
+    try:
+        offset = float(value)
+    except (TypeError, ValueError):
+        return default
+    if offset == int(offset):
+        return int(offset)
+    return offset
+
+
 def _refresh_tz_cache():
     now = _time.time()
     if _tz_cache["expires"] > now:
@@ -31,7 +44,7 @@ def _refresh_tz_cache():
     from src.db import get_setting
     try:
         _tz_cache["name"] = get_setting('timezone_name', 'America/New_York')
-        _tz_cache["offset"] = int(get_setting('timezone_offset', '-4'))
+        _tz_cache["offset"] = parse_timezone_offset(get_setting('timezone_offset', '-4'))
     except Exception:
         _tz_cache["name"] = 'America/New_York'
         _tz_cache["offset"] = -4
@@ -52,8 +65,8 @@ def get_current_timezone() -> ZoneInfo:
         return ZoneInfo('America/New_York')
 
 
-def get_timezone_offset() -> int:
-    """Get current UTC offset in hours."""
+def get_timezone_offset() -> int | float:
+    """Get current UTC offset in hours (may be fractional, e.g. 5.5)."""
     _refresh_tz_cache()
     return _tz_cache["offset"] if _tz_cache["offset"] is not None else -4
 

@@ -1641,9 +1641,11 @@ async function saveSession(el){
   const id=el.dataset.sid;
   const endTime=el.querySelector('.se-end').value;
   const startTime=el.querySelector('.se-start').value;
+  const appName=el.querySelector('.se-app').value;
   const body={};
   if(endTime) body.end_ts=endTime;
   if(startTime) body.start_ts=startTime;
+  if(appName) body.app=appName;
   try{
     await fetch(API+'/api/screentime/correct/'+id,{
       method:'POST',
