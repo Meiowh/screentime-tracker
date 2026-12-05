@@ -270,6 +270,13 @@ async def month_overview_api(request: Request) -> JSONResponse:
     return JSONResponse(models.get_month_overview(year, month))
 
 
+@mcp.custom_route("/api/screentime/compare/{date1}/{date2}", methods=["GET"])
+async def compare_days_api(request: Request) -> JSONResponse:
+    date1 = request.path_params["date1"]
+    date2 = request.path_params["date2"]
+    return JSONResponse(models.compare_days(date1, date2))
+
+
 @mcp.custom_route("/api/history/delete/{event_id}", methods=["GET", "DELETE"])
 async def delete_event_route(request: Request) -> JSONResponse:
     event_id = int(request.path_params["event_id"])

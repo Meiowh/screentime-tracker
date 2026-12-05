@@ -458,39 +458,37 @@ def get_weekly_trend() -> dict:
 # ---------------------------------------------------------------------------
 
 def get_hourly_distribution() -> dict:
-    """24-hour heatmap data with per-app breakdown."""
-    rows = db.get_hourly_distribution(_tz_name(), days_back=7)
-    hours = {h: {"session_count": 0, "total_seconds": 0, "total_formatted": "0m", "apps": {}} for h in range(24)}
-    for r in rows:
-        h = r["hour"]
-        hours[h]["session_count"] = r["session_count"]
-        hours[h]["total_seconds"] = r["total_seconds"]
-        hours[h]["total_formatted"] = _fmt_duration(r["total_seconds"])
-
-    # Per-app breakdown: iterate sessions, distribute seconds to hours
-    sessions = db.get_sessions_today(_tz_name())
+    """24-hour heatmap over the last 7 local days, split at hour and midnight boundaries."""
     now = _now()
-    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    tz = _tz()
+    end_date = now.date()
+    start_date = end_date - timedelta(days=6)
+    window_start = day_start(start_date, tz)
+    window_end = day_start(end_date + timedelta(days=1), tz)
+    sessions = db.get_sessions_overlapping_range(window_start, window_end)
+    hours = {h: {"session_count": 0, "total_seconds": 0, "total_formatted": "0m", "apps": {}} for h in range(24)}
     for s in sessions:
+        clipped = clip_session(s, window_start, window_end, now)
+        if clipped is None:
+            continue
+        start, end = clipped
         app = s["app"]
-        start = _to_local(s["start_ts"])
-        end = _to_local(s["end_ts"]) if s["end_ts"] else now
-
-        # Clip to today's boundaries for cross-midnight sessions
-        start = max(start, today_start)
-
-        # Walk through each hour the session spans
+        counted_hours: set[int] = set()
         current = start
         while current < end:
             h = current.hour
-            # End of this hour slot
             next_hour = current.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
             slot_end = min(next_hour, end)
             secs = int((slot_end - current).total_seconds())
             if secs > 0:
+                hours[h]["total_seconds"] += secs
                 hours[h]["apps"][app] = hours[h]["apps"].get(app, 0) + secs
+                if h not in counted_hours:
+                    hours[h]["session_count"] += 1
+                    counted_hours.add(h)
             current = slot_end
-
+    for info in hours.values():
+        info["total_formatted"] = _fmt_duration(info["total_seconds"])
     return {"hours": hours, "period": "last 7 days"}
 
 
@@ -499,21 +497,40 @@ def get_hourly_distribution() -> dict:
 # ---------------------------------------------------------------------------
 
 def get_longest_session_today() -> dict:
-    """Find the longest single session today."""
-    sessions = db.get_sessions_today(_tz_name())
-    if not sessions:
+    """Find the longest single session today, using only today's clipped portion."""
+    now = _now()
+    tz = _tz()
+    today = now.date()
+    window_start = day_start(today, tz)
+    window_end = day_start(today + timedelta(days=1), tz)
+    sessions = db.get_sessions_overlapping_range(window_start, window_end)
+
+    best = None
+    best_dur = 0
+    best_span = None
+    for s in sessions:
+        clipped = clip_session(s, window_start, window_end, now)
+        if clipped is None:
+            continue
+        start, end = clipped
+        dur = int((end - start).total_seconds())
+        if dur > best_dur:
+            best = s
+            best_dur = dur
+            best_span = (start, end)
+
+    if not best:
         return {"found": False, "message": "No sessions today."}
 
-    longest = max(sessions, key=lambda s: _session_duration_seconds(s))
-    dur = _session_duration_seconds(longest)
+    start, end = best_span
     return {
         "found": True,
-        "app": longest["app"],
-        "duration_seconds": dur,
-        "duration_formatted": _fmt_duration(dur),
-        "started": _to_local(longest["start_ts"]).strftime("%H:%M:%S"),
-        "ended": _to_local(longest["end_ts"]).strftime("%H:%M:%S") if longest["end_ts"] else "still active",
-        "session_id": longest["id"],
+        "app": best["app"],
+        "duration_seconds": best_dur,
+        "duration_formatted": _fmt_duration(best_dur),
+        "started": start.strftime("%H:%M:%S"),
+        "ended": "still active" if best["end_ts"] is None else end.strftime("%H:%M:%S"),
+        "session_id": best["id"],
     }
 
 
@@ -522,32 +539,48 @@ def get_longest_session_today() -> dict:
 # ---------------------------------------------------------------------------
 
 def get_app_usage(app_name: str) -> dict:
-    """Usage history for a specific app."""
-    sessions = db.get_sessions_for_app_today(app_name, _tz_name())
-    total = sum(_session_duration_seconds(s) for s in sessions)
+    """Usage history for a specific app today, clipped to the local day."""
+    now = _now()
+    tz = _tz()
+    today = now.date()
+    window_start = day_start(today, tz)
+    window_end = day_start(today + timedelta(days=1), tz)
+    sessions = [
+        s for s in db.get_sessions_overlapping_range(window_start, window_end)
+        if s["app"] == app_name
+    ]
+    items = []
+    total = 0
+    for s in sessions:
+        clipped = clip_session(s, window_start, window_end, now)
+        if clipped is None:
+            continue
+        start, end = clipped
+        dur = int((end - start).total_seconds())
+        if dur <= 0:
+            continue
+        total += dur
+        items.append({
+            "id": s["id"],
+            "start": start.strftime("%H:%M:%S"),
+            "end": "active" if s["end_ts"] is None else end.strftime("%H:%M:%S"),
+            "duration": _fmt_duration(dur),
+        })
     return {
         "app": app_name,
-        "today_sessions": len(sessions),
+        "today_sessions": len(items),
         "today_total_seconds": total,
         "today_total_formatted": _fmt_duration(total),
-        "sessions": [
-            {
-                "id": s["id"],
-                "start": _to_local(s["start_ts"]).strftime("%H:%M:%S"),
-                "end": _to_local(s["end_ts"]).strftime("%H:%M:%S") if s["end_ts"] else "active",
-                "duration": _fmt_duration(_session_duration_seconds(s)),
-            }
-            for s in sessions
-        ],
+        "sessions": items,
     }
 
 
 def app_open_count(app_name: str) -> dict:
-    """How many times an app was opened today."""
-    sessions = db.get_sessions_for_app_today(app_name, _tz_name())
+    """How many times an app was opened today (sessions with time on this local day)."""
+    usage = get_app_usage(app_name)
     return {
         "app": app_name,
-        "open_count_today": len(sessions),
+        "open_count_today": usage["today_sessions"],
     }
 
 
@@ -767,22 +800,18 @@ def daily_report() -> dict:
 # ---------------------------------------------------------------------------
 
 def compare_days(date1: str, date2: str) -> dict:
-    """Compare screen time between two dates (YYYY-MM-DD)."""
-    now = _now()
-    tz = _tz()
+    """Compare screen time between two dates (YYYY-MM-DD).
 
+    Totals come from get_day_summary, the same function as the per-day query.
+    """
     def _summarize(date_str: str):
-        d = datetime.strptime(date_str, "%Y-%m-%d").date()
-        window_start = day_start(d, tz)
-        window_end = day_start(d + timedelta(days=1), tz)
-        sessions = db.get_sessions_overlapping_range(window_start, window_end)
-        t = accumulate_daily_totals(sessions, d, d, tz, now)[d]
+        s = get_day_summary(date_str)
         return {
-            "total_seconds": t.total_seconds,
-            "total_formatted": _fmt_duration(t.total_seconds),
-            "session_count": t.total_opens,
-            "app_count": t.app_count,
-            "top_app": max(t.apps, key=t.apps.get) if t.app_count else None,
+            "total_seconds": s["total_seconds"],
+            "total_formatted": s["total_formatted"],
+            "session_count": s["total_opens"],
+            "app_count": s["app_count"],
+            "top_app": s["apps"][0]["app"] if s["apps"] else None,
         }
 
     d1 = _summarize(date1)
@@ -847,6 +876,7 @@ def get_day_summary(date_str: str) -> dict:
         "total_seconds": total_seconds,
         "total_formatted": _fmt_duration(total_seconds),
         "app_count": totals.app_count,
+        "total_opens": totals.total_opens,
         "apps": app_list,
         "hourly": {str(h): data for h, data in hourly.items()},
     }

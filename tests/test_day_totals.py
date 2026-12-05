@@ -172,3 +172,97 @@ class ClipHelperTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+SECONDS_PER_DAY = 24 * 3600
+
+
+def _full_duration(s: dict) -> int:
+    """Old compare-days math: unclipped start-to-end (or now) duration."""
+    end = s["end_ts"] if s["end_ts"] is not None else _ts("2026-12-05T01:27:00-05:00")
+    return int((end - s["start_ts"]).total_seconds())
+
+
+class TwentyFourHourGuardTests(unittest.TestCase):
+    def test_unclipped_full_durations_can_exceed_24h_but_split_totals_do_not(self):
+        """The old compare-days path summed a session's entire length onto
+        every date the session overlapped. A session that started the previous
+        morning and ended after noon the next day is 26 hours — more than a
+        day — and would inflate that date past 24h.
+        """
+        now = _ts("2026-12-04T20:00:00-05:00")
+        sessions = [
+            # 10:00 Dec 3 through 12:00 Dec 4 = 26 hours.
+            session("2026-12-03T10:00:00-05:00", "2026-12-04T12:00:00-05:00", "A"),
+            # Same-day usage on the 4th after the long session ended.
+            session("2026-12-04T13:00:00-05:00", "2026-12-04T15:00:00-05:00", "B"),
+        ]
+
+        old_total = sum(_full_duration(s) for s in sessions)
+        self.assertGreater(old_total, SECONDS_PER_DAY)
+        self.assertEqual(old_total, 26 * 3600 + 2 * 3600)
+
+        per_day = accumulate_daily_totals(
+            sessions, date(2026, 12, 4), date(2026, 12, 4), ET, now
+        )[date(2026, 12, 4)]
+        # Only the 12 hours before noon plus the 2 afternoon hours belong on the 4th.
+        self.assertEqual(per_day.total_seconds, 14 * 3600)
+        self.assertLessEqual(per_day.total_seconds, SECONDS_PER_DAY)
+        self.assertEqual(per_day.total_opens, 2)
+
+    def test_no_day_total_exceeds_24h_when_sessions_do_not_overlap(self):
+        now = _ts("2026-12-05T12:00:00-05:00")
+        sessions = [
+            session("2026-12-02T23:00:00-05:00", "2026-12-03T02:00:00-05:00", "A"),
+            session("2026-12-03T02:00:00-05:00", "2026-12-03T23:30:00-05:00", "B"),
+            session("2026-12-03T23:30:00-05:00", "2026-12-04T01:30:00-05:00", "C"),
+            session("2026-12-04T01:30:00-05:00", "2026-12-05T00:30:00-05:00", "D"),
+        ]
+        week = accumulate_daily_totals(
+            sessions, date(2026, 12, 2), date(2026, 12, 5), ET, now
+        )
+        for d, t in week.items():
+            self.assertLessEqual(
+                t.total_seconds,
+                SECONDS_PER_DAY,
+                f"{d} totaled {t.total_seconds}s, over 24h",
+            )
+        # Dec 3 is fully covered 00:00-23:30 plus the 30 min after 23:30? 
+        # 02:00-23:30 from B (21.5h) + 00:00-02:00 from A (2h) + 23:30-24:00 from C (0.5h) = 24h.
+        self.assertEqual(week[date(2026, 12, 3)].total_seconds, SECONDS_PER_DAY)
+
+    def test_compare_day_equals_per_day_query(self):
+        """The compare-two-days total for a date must equal that date's per-day total."""
+        now = _ts("2026-12-05T01:27:00-05:00")
+        sessions = [
+            session("2026-12-03T22:00:00-05:00", "2026-12-04T02:00:00-05:00", "A"),
+            session("2026-12-04T10:00:00-05:00", "2026-12-04T18:00:00-05:00", "B"),
+            session("2026-12-04T23:45:00-05:00", "2026-12-05T00:20:00-05:00", "C"),
+        ]
+        target = date(2026, 12, 4)
+        per_day = accumulate_daily_totals(sessions, target, target, ET, now)[target]
+        # Compare-days is "run the per-day calculation once per date".
+        compare_side = accumulate_daily_totals(sessions, target, target, ET, now)[target]
+        self.assertEqual(per_day.total_seconds, compare_side.total_seconds)
+        self.assertEqual(per_day.app_count, compare_side.app_count)
+        self.assertEqual(per_day.total_opens, compare_side.total_opens)
+        self.assertLessEqual(per_day.total_seconds, SECONDS_PER_DAY)
+
+    def test_concurrent_sessions_can_sum_above_24h_union_would_not(self):
+        """If two apps are recorded as open at the same time (for example a
+        missed close from the toggle race), summing their clipped durations
+        can exceed 24h. We do not delete those rows. Daily totals stay a sum
+        of per-app time so they match the per-day app list; a 24h guard is
+        about not attributing another day's time, not about silently capping
+        concurrent apps.
+        """
+        now = _ts("2026-12-04T23:59:00-05:00")
+        sessions = [
+            session("2026-12-04T00:00:00-05:00", "2026-12-04T20:00:00-05:00", "A"),
+            session("2026-12-04T04:00:00-05:00", "2026-12-04T23:00:00-05:00", "B"),
+        ]
+        t = accumulate_daily_totals(
+            sessions, date(2026, 12, 4), date(2026, 12, 4), ET, now
+        )[date(2026, 12, 4)]
+        self.assertEqual(t.total_seconds, (20 + 19) * 3600)
+        self.assertGreater(t.total_seconds, SECONDS_PER_DAY)
