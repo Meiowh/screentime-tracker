@@ -75,6 +75,9 @@ INSERT INTO settings (key, value) VALUES ('timezone_offset', '-4')
 ON CONFLICT (key) DO NOTHING;
 INSERT INTO settings (key, value) VALUES ('timezone_name', 'America/New_York')
 ON CONFLICT (key) DO NOTHING;
+
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS source TEXT;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS original_app TEXT;
 """
 
 
@@ -159,12 +162,17 @@ def get_all_active_sessions():
         return [dict(r) for r in cur.fetchall()]
 
 
-def create_session(app: str):
-    """Open a new session for the given app."""
+def create_session(app: str, original_app: str | None = None):
+    """Open a new session for the given app.
+
+    `original_app` records the incoming shortcut name when it is an alias of
+    `app` (for example GrokBot -> 恋爱中). Raw events still store that name.
+    """
     with get_cursor() as cur:
         cur.execute(
-            "INSERT INTO sessions (app, start_ts) VALUES (%s, NOW()) RETURNING *",
-            (app,),
+            """INSERT INTO sessions (app, start_ts, original_app)
+               VALUES (%s, NOW(), %s) RETURNING *""",
+            (app, original_app),
         )
         return dict(cur.fetchone())
 

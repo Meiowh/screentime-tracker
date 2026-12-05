@@ -41,9 +41,23 @@ def maybe_run_rebuild():
         print(f"[rebuild] mode={mode} FAILED: {e}")
 
 
+def maybe_run_alias_merge():
+    """One-off: MERGE_APP_ALIASES=dryrun|apply|undo (see src/alias_merge.py)."""
+    mode = os.environ.get("MERGE_APP_ALIASES", "").strip()
+    if not mode:
+        return
+    try:
+        from src import alias_merge
+        result = alias_merge.run(mode)
+        print(f"[alias-merge] mode={mode} done: {str(result)[:1500]}")
+    except Exception as e:
+        print(f"[alias-merge] mode={mode} FAILED: {e}")
+
+
 if __name__ == "__main__":
     init_db()
     maybe_run_rebuild()
+    maybe_run_alias_merge()
 
     # Start background sleep checker thread
     checker = threading.Thread(target=background_sleep_checker, daemon=True)

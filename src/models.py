@@ -8,6 +8,7 @@ from src.config import (
     get_current_timezone, get_timezone_label,
 )
 from src import db
+from src.aliases import canonical_app_name, aliased_original, normalize_app_name
 from src.day_totals import accumulate_daily_totals, clip_session, day_start
 from src.dates import parse_iso_date, parse_year_month
 
@@ -84,8 +85,14 @@ def handle_toggle(app_name: str) -> dict:
     2. Active session for diff app  -> close old (new_app), open new
     3. No active session            -> open new
     Always records an app_toggle event.
+
+    The event stores the incoming name unchanged. Session rows use the
+    canonical name (GrokBot / 'Grok Bot' -> 恋爱中).
     """
     from datetime import timezone as tz
+    raw_name = normalize_app_name(app_name)
+    app_name = canonical_app_name(raw_name) or raw_name
+    original_app = aliased_original(raw_name)
     now_utc = datetime.now(tz.utc)
     log_entry = {
         "time": _now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
@@ -118,7 +125,7 @@ def handle_toggle(app_name: str) -> dict:
                 _toggle_log.append(log_entry)
                 if len(_toggle_log) > _TOGGLE_LOG_MAX:
                     _toggle_log.pop(0)
-                db.insert_event("app_toggle", value=app_name)
+                db.insert_event("app_toggle", value=raw_name or app_name)
                 return {"action": "ignored", "app": app_name, "reason": "duplicate_guard", "ms_since_last": round(ms_since_last * 1000)}
 
     # Fast-switch guard: ignore if this app was closed within 1.3s
@@ -135,7 +142,7 @@ def handle_toggle(app_name: str) -> dict:
             _toggle_log.append(log_entry)
             if len(_toggle_log) > _TOGGLE_LOG_MAX:
                 _toggle_log.pop(0)
-            db.insert_event("app_toggle", value=app_name)
+            db.insert_event("app_toggle", value=raw_name or app_name)
             return {"action": "ignored", "app": app_name, "reason": "fast_switch_guard", "seconds_since_close": round(seconds_since_close, 1)}
 
     active = db.get_active_session()
@@ -154,7 +161,7 @@ def handle_toggle(app_name: str) -> dict:
         log_entry["action"] = "closed"
     elif active and active["app"] != app_name:
         db.close_session(active["id"], end_reason="new_app")
-        new_session = db.create_session(app_name)
+        new_session = db.create_session(app_name, original_app=original_app)
         result = {
             "action": "switched",
             "closed_app": active["app"],
@@ -163,7 +170,7 @@ def handle_toggle(app_name: str) -> dict:
         }
         log_entry["action"] = f"switched({active['app']}->{app_name})"
     else:
-        new_session = db.create_session(app_name)
+        new_session = db.create_session(app_name, original_app=original_app)
         result = {
             "action": "opened",
             "app": app_name,
@@ -175,9 +182,11 @@ def handle_toggle(app_name: str) -> dict:
     if len(_toggle_log) > _TOGGLE_LOG_MAX:
         _toggle_log.pop(0)
 
-    # Always record the event
-    db.insert_event("app_toggle", value=app_name)
-
+    # Always record the event (original incoming name, not the canonical one)
+    db.insert_event("app_toggle", value=raw_name or app_name)
+    if original_app:
+        result["raw_app"] = original_app
+        result["canonical_app"] = app_name
     return result
 
 
@@ -235,14 +244,16 @@ def auto_close_stale_sessions():
 
 def force_close_app(app_name: str) -> dict:
     """Force-close all active sessions for a specific app."""
+    raw_name = normalize_app_name(app_name)
+    app_name = canonical_app_name(raw_name) or raw_name
     actives = db.get_all_active_sessions()
     closed = 0
     for s in actives:
         if s["app"] == app_name:
             db.close_session(s["id"], end_reason="force_closed")
             closed += 1
-    db.insert_event("force_close", value=app_name)
-    return {"app": app_name, "closed_sessions": closed}
+    db.insert_event("force_close", value=raw_name or app_name)
+    return {"app": app_name, "closed_sessions": closed, "raw_app": raw_name or app_name}
 
 
 def force_close_all() -> dict:
@@ -541,6 +552,7 @@ def get_longest_session_today() -> dict:
 
 def get_app_usage(app_name: str) -> dict:
     """Usage history for a specific app today, clipped to the local day."""
+    app_name = canonical_app_name(app_name) or normalize_app_name(app_name)
     now = _now()
     tz = _tz()
     today = now.date()

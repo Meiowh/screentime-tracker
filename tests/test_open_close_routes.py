@@ -24,7 +24,10 @@ class OpenCloseRouteTests(unittest.TestCase):
     def test_space_encoded_as_percent20(self):
         r, ins = self._hit("/api/screentime/open/Grok%20Bot")
         self.assertEqual(r.status_code, 200)
+        # Event payload keeps the original name; response also names the alias target.
         ins.assert_called_once_with("app_open", value="Grok Bot")
+        self.assertEqual(r.json()["app"], "Grok Bot")
+        self.assertEqual(r.json()["canonical_app"], "恋爱中")
 
     def test_chinese_name_percent_encoded(self):
         r, ins = self._hit("/api/screentime/close/%E5%B0%8F%E7%BA%A2%E4%B9%A6")

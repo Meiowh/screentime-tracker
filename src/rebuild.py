@@ -102,21 +102,46 @@ class _Index:
         return [x for x in self.items[lo:hi] if x[1] > start]
 
 
-def plan_rebuild(sessions, events, tz, cutoff):
+def plan_rebuild(sessions, events, tz, cutoff, canonical_name=None,
+                 scope_mode="oc_days", only_apps=None):
     """Decide what to archive and what to insert.
 
     sessions: dicts with id, app, start_ts, end_ts (tz-aware or None), duration_seconds
     events:   dicts with type, value, ts (tz-aware)
+    canonical_name: optional callable(name) -> name (e.g. aliases.canonical_app_name).
+        Applied to event values and session app names when grouping.
+    scope_mode:
+        "oc_days"       – every closed session that started on a local day with
+                          at least one open/close event (original behaviour).
+        "from_first_oc" – only sessions that start at or after that day's first
+                          open/close event, or that overlap a pair / sit in the
+                          late-close ghost window. Use this when open/close
+                          recording started mid-day, so earlier toggle sessions
+                          are left alone.
+    only_apps: optional iterable of canonical app names to process.
     Returns a dict: archive [(session, reason)], insert [dict], per_app stats.
     """
+    canon = canonical_name or (lambda n: n)
+    wanted = set(only_apps) if only_apps is not None else None
+
     oc_events = defaultdict(list)
     for e in events:
         if e["type"] in ("app_open", "app_close") and e["ts"] < cutoff:
-            oc_events[e["value"]].append((e["ts"], e["type"]))
+            app = canon(e["value"])
+            if not app:
+                continue
+            if wanted is not None and app not in wanted:
+                continue
+            oc_events[app].append((e["ts"], e["type"]))
 
     by_app = defaultdict(list)
     for s in sessions:
-        by_app[s["app"]].append(s)
+        app = canon(s["app"])
+        if wanted is not None and app not in wanted:
+            continue
+        row = dict(s)
+        row["app"] = app
+        by_app[app].append(row)
 
     archive = {}          # session id -> (session, reason)
     candidates = []       # inserted sessions before overlap resolution
@@ -128,10 +153,27 @@ def plan_rebuild(sessions, events, tz, cutoff):
         covered_days = {ts.astimezone(tz).date() for ts, _ in evs}
         pair_idx = _Index([(a, b) for a, b in pairs])
         ev_ts = [t for t, _ in evs]
+        first_oc_on_day = {}
+        for ts, _ in evs:
+            d = ts.astimezone(tz).date()
+            first_oc_on_day[d] = ts if d not in first_oc_on_day else min(first_oc_on_day[d], ts)
 
-        scope = [s for s in by_app.get(app, [])
-                 if s["end_ts"] is not None and s["end_ts"] <= cutoff
-                 and s["start_ts"].astimezone(tz).date() in covered_days]
+        scope = []
+        for s in by_app.get(app, []):
+            if s["end_ts"] is None or s["end_ts"] > cutoff:
+                continue
+            day = s["start_ts"].astimezone(tz).date()
+            if day not in covered_days:
+                continue
+            if scope_mode == "from_first_oc":
+                first = first_oc_on_day[day]
+                overlaps = bool(pair_idx.overlapping(s["start_ts"], s["end_ts"]))
+                i = bisect_right(ev_ts, s["start_ts"]) - 1
+                late_close = (i >= 0 and evs[i][1] == "app_close"
+                              and _secs(evs[i][0], s["start_ts"]) <= GHOST_WINDOW_S)
+                if s["start_ts"] < first and not overlaps and not late_close:
+                    continue
+            scope.append(s)
 
         matched_pairs = set()
         counts = defaultdict(int)

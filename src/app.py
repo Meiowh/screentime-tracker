@@ -9,6 +9,7 @@ from mcp.server.fastmcp import FastMCP
 from src.config import PORT, get_current_timezone, get_timezone_offset, get_timezone_label
 from src import models
 from src.dates import InvalidDateError, has_nearby_timestamp
+from src.aliases import canonical_app_name, normalize_app_name
 from src.dashboard import render_dashboard
 from src.notify import send_telegram_notification
 
@@ -107,20 +108,24 @@ async def toggle_log(request: Request) -> HTMLResponse:
 
 # --- Core toggle (iPhone shortcut hits this) ---
 
-@mcp.custom_route("/api/screentime/toggle/{app_name}", methods=["GET"])
-async def toggle(request: Request) -> JSONResponse:
-    app_name = request.path_params["app_name"]
-    result = models.handle_toggle(app_name)
-    return JSONResponse(result)
-
-
-# --- Open/Close observation endpoints (parallel data collection, no logic changes) ---
-
 def _clean_app_name(raw: str) -> str:
     """App names come from a URL path: Starlette already percent-decodes it
     ('Grok%20Bot' -> 'Grok Bot'); only trim stray whitespace here."""
     return (raw or "").strip()
 
+
+
+
+@mcp.custom_route("/api/screentime/toggle/{app_name}", methods=["GET"])
+async def toggle(request: Request) -> JSONResponse:
+    app_name = _clean_app_name(request.path_params["app_name"])
+    if not app_name:
+        return JSONResponse({"error": "app name is empty"}, status_code=400)
+    result = models.handle_toggle(app_name)
+    return JSONResponse(result)
+
+
+# --- Open/Close observation endpoints (parallel data collection, no logic changes) ---
 
 @mcp.custom_route("/api/screentime/open/{app_name}", methods=["GET"])
 async def open_app(request: Request) -> JSONResponse:
@@ -128,8 +133,12 @@ async def open_app(request: Request) -> JSONResponse:
     if not app_name:
         return JSONResponse({"error": "app name is empty"}, status_code=400)
     from src.db import insert_event
-    ev = insert_event("app_open", value=app_name)
-    return JSONResponse({"event": "app_open", "app": app_name, "id": ev["id"], "ts": str(ev["ts"])})
+    ev = insert_event("app_open", value=app_name)  # original name, recoverable
+    payload = {"event": "app_open", "app": app_name, "id": ev["id"], "ts": str(ev["ts"])}
+    canon = canonical_app_name(app_name)
+    if canon != app_name:
+        payload["canonical_app"] = canon
+    return JSONResponse(payload)
 
 
 @mcp.custom_route("/api/screentime/close/{app_name}", methods=["GET"])
@@ -138,8 +147,12 @@ async def close_app(request: Request) -> JSONResponse:
     if not app_name:
         return JSONResponse({"error": "app name is empty"}, status_code=400)
     from src.db import insert_event
-    ev = insert_event("app_close", value=app_name)
-    return JSONResponse({"event": "app_close", "app": app_name, "id": ev["id"], "ts": str(ev["ts"])})
+    ev = insert_event("app_close", value=app_name)  # original name, recoverable
+    payload = {"event": "app_close", "app": app_name, "id": ev["id"], "ts": str(ev["ts"])}
+    canon = canonical_app_name(app_name)
+    if canon != app_name:
+        payload["canonical_app"] = canon
+    return JSONResponse(payload)
 
 
 # --- Read-only export (used for backups before data migrations) ---
@@ -162,6 +175,23 @@ async def export_table(request: Request) -> JSONResponse:
     rows = export_rows(table, after_id, limit)
     nxt = rows[-1]["id"] if len(rows) == limit else None
     return JSONResponse({"table": table, "count": len(rows), "next_after_id": nxt, "rows": rows})
+
+
+@mcp.custom_route("/api/debug/alias_merge_report", methods=["GET"])
+async def alias_merge_report(request: Request) -> JSONResponse:
+    """Read-only: the stored reports of the GrokBot -> 恋爱中 alias merge."""
+    from src.db import get_setting
+    out = {}
+    for name, key in (("applied_at", "alias_merge_applied"),
+                      ("report", "alias_merge_report"),
+                      ("dryrun", "alias_merge_dryrun"),
+                      ("undo", "alias_merge_undo")):
+        raw = get_setting(key, "")
+        try:
+            out[name] = json.loads(raw) if raw.startswith("{") else (raw or None)
+        except ValueError:
+            out[name] = raw
+    return JSONResponse(out)
 
 
 @mcp.custom_route("/api/debug/rebuild_report", methods=["GET"])
@@ -203,8 +233,8 @@ async def compare_signals(request: Request) -> HTMLResponse:
         """, (days,))
         rows = [dict(r) for r in cur.fetchall()]
 
-    # Filter to only apps that have open/close data
-    oc_apps = set(r["value"] for r in rows if r["type"] in ("app_open", "app_close"))
+    # Filter to only apps that have open/close data (aliases share a bucket).
+    oc_apps = set(canonical_app_name(r["value"]) for r in rows if r["type"] in ("app_open", "app_close"))
 
     lines = [
         f"=== Toggle vs Open/Close 对比 (最近{days}天, {get_timezone_label()}) ===",
@@ -218,7 +248,7 @@ async def compare_signals(request: Request) -> HTMLResponse:
     oc_ts_by_app = {}
     toggle_ts_by_app = {}
     for r in rows:
-        app = r["value"] or "?"
+        app = canonical_app_name(r["value"] or "?")
         if r["ts"] is None:
             continue
         if r["type"] in ("app_open", "app_close"):
@@ -230,10 +260,11 @@ async def compare_signals(request: Request) -> HTMLResponse:
     for lst in toggle_ts_by_app.values():
         lst.sort()
 
-    other_toggles = sum(1 for r in rows if r["type"] == "app_toggle" and r["value"] not in oc_apps)
+    other_toggles = sum(1 for r in rows if r["type"] == "app_toggle" and canonical_app_name(r["value"]) not in oc_apps)
 
     for r in rows:
-        app = r["value"] or "?"
+        raw_app = r["value"] or "?"
+        app = canonical_app_name(raw_app)
         etype = r["type"]
         # Timeline focuses on apps that have open/close data.
         if app not in oc_apps:
@@ -248,20 +279,23 @@ async def compare_signals(request: Request) -> HTMLResponse:
             tag = "[toggle] "
             matched = has_nearby_timestamp(r["ts"], oc_ts_by_app.get(app, []))
             note = "✓" if matched else "⚠ toggle 无对应 open/close"
-            lines.append(f"{ts} | {tag:11s} | {app:20s} | {note}")
+            label = app if raw_app == app else f"{app} ({raw_app})"
+            lines.append(f"{ts} | {tag:11s} | {label:20s} | {note}")
         elif etype == "app_open":
             tag = "[open]   "
             matched = has_nearby_timestamp(r["ts"], toggle_ts_by_app.get(app, []))
             note = "✓" if matched else "⚠ open 无对应 toggle（自动化漏报？）"
-            lines.append(f"{ts} | {tag:11s} | {app:20s} | {note}")
+            label = app if raw_app == app else f"{app} ({raw_app})"
+            lines.append(f"{ts} | {tag:11s} | {label:20s} | {note}")
         elif etype == "app_close":
             tag = "[close]  "
             matched = has_nearby_timestamp(r["ts"], toggle_ts_by_app.get(app, []))
             note = "✓" if matched else "⚠ close 无对应 toggle（toggle 漏了？）"
-            lines.append(f"{ts} | {tag:11s} | {app:20s} | {note}")
+            label = app if raw_app == app else f"{app} ({raw_app})"
+            lines.append(f"{ts} | {tag:11s} | {label:20s} | {note}")
 
     # Summary
-    toggles_for_oc_apps = [r for r in rows if r["type"] == "app_toggle" and r["value"] in oc_apps]
+    toggles_for_oc_apps = [r for r in rows if r["type"] == "app_toggle" and canonical_app_name(r["value"]) in oc_apps]
     opens = [r for r in rows if r["type"] == "app_open"]
     closes = [r for r in rows if r["type"] == "app_close"]
 
