@@ -542,3 +542,15 @@ def set_setting(key: str, value: str):
             (key, value),
         )
         return dict(cur.fetchone())
+
+
+def export_rows(table: str, after_id: int, limit: int):
+    """Read-only: rows of sessions/events with id > after_id, ordered by id (JSON-safe)."""
+    if table not in ("sessions", "events"):
+        raise ValueError("unsupported table")
+    with get_cursor() as cur:
+        cur.execute(f"SELECT * FROM {table} WHERE id > %s ORDER BY id LIMIT %s", (after_id, limit))
+        rows = []
+        for r in cur.fetchall():
+            rows.append({k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in dict(r).items()})
+        return rows

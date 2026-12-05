@@ -132,6 +132,28 @@ async def close_app(request: Request) -> JSONResponse:
     return JSONResponse({"event": "app_close", "app": app_name, "id": ev["id"], "ts": str(ev["ts"])})
 
 
+# --- Read-only export (used for backups before data migrations) ---
+
+@mcp.custom_route("/api/debug/export/{table}", methods=["GET"])
+async def export_table(request: Request) -> JSONResponse:
+    """Page through all rows of `sessions` or `events` by id (read-only).
+
+    ?after_id=0&limit=5000 ; follow `next_after_id` until it is null.
+    """
+    from src.db import export_rows
+    table = request.path_params["table"]
+    if table not in ("sessions", "events"):
+        return JSONResponse({"error": "table must be 'sessions' or 'events'"}, status_code=400)
+    try:
+        after_id = int(request.query_params.get("after_id", "0"))
+        limit = min(max(int(request.query_params.get("limit", "5000")), 1), 20000)
+    except ValueError:
+        return JSONResponse({"error": "after_id and limit must be integers"}, status_code=400)
+    rows = export_rows(table, after_id, limit)
+    nxt = rows[-1]["id"] if len(rows) == limit else None
+    return JSONResponse({"table": table, "count": len(rows), "next_after_id": nxt, "rows": rows})
+
+
 # --- Comparison page: toggle vs open/close ---
 
 @mcp.custom_route("/api/debug/compare", methods=["GET"])
