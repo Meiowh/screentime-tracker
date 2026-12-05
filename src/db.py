@@ -387,6 +387,23 @@ def get_sessions_for_app_today(app: str, tz_name: str):
         return [dict(r) for r in cur.fetchall()]
 
 
+def get_sessions_overlapping_range(range_start, range_end):
+    """Sessions that overlap [range_start, range_end).
+
+    range_start and range_end should be timezone-aware datetimes.
+    An open session (end_ts IS NULL) is treated as still running.
+    """
+    with get_cursor() as cur:
+        cur.execute(
+            """SELECT * FROM sessions
+             WHERE start_ts < %s
+               AND (end_ts IS NULL OR end_ts > %s)
+             ORDER BY start_ts""",
+            (range_end, range_start),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+
 def get_weekly_sessions(tz_name: str):
     """All sessions from the last 7 days."""
     with get_cursor() as cur:

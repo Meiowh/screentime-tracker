@@ -1,13 +1,14 @@
 """Core business logic — toggle handling, summaries, analytics."""
 
 import calendar
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from src.config import (
     NIGHT_OWL_START, NIGHT_OWL_END,
     AUTO_CLOSE_HOURS, SLEEP_INFER_HOURS,
     get_current_timezone, get_timezone_label,
 )
 from src import db
+from src.day_totals import accumulate_daily_totals, clip_session, day_start
 
 
 def _tz():
@@ -260,37 +261,28 @@ def calculate_today_summary() -> dict:
     """Aggregate today's sessions into a summary. Cross-midnight sessions are
     clipped so only today's portion (from 00:00 local) counts."""
     now = _now()
-    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    sessions = db.get_sessions_today(_tz_name())
+    tz = _tz()
+    today = now.date()
+    window_start = day_start(today, tz)
+    window_end = day_start(today + timedelta(days=1), tz)
+    sessions = db.get_sessions_overlapping_range(window_start, window_end)
 
     apps: dict[str, dict] = {}
     for s in sessions:
+        clipped = clip_session(s, window_start, window_end, now)
+        if clipped is None:
+            continue
+        effective_start, effective_end = clipped
+        dur = int((effective_end - effective_start).total_seconds())
+        if dur <= 0:
+            continue
         app = s["app"]
         if app not in apps:
             apps[app] = {"open_count": 0, "total_seconds": 0, "status": "closed", "current_session_seconds": 0}
-
-        # Determine effective start (clip to today 00:00 if session started yesterday)
-        local_start = _to_local(s["start_ts"])
-        effective_start = max(local_start, today_start)
-
-        # Determine effective end
-        if s["end_ts"] is None:
-            effective_end = now
-            apps[app]["status"] = "active"
-        else:
-            effective_end = _to_local(s["end_ts"])
-
-        dur = max(0, int((effective_end - effective_start).total_seconds()))
-
-        # Only count as an "open" if the session started today
-        if local_start >= today_start:
-            apps[app]["open_count"] += 1
-        else:
-            # Cross-midnight session: count as 1 open for today's portion
-            apps[app]["open_count"] += 1
-
+        apps[app]["open_count"] += 1
         apps[app]["total_seconds"] += dur
         if s["end_ts"] is None:
+            apps[app]["status"] = "active"
             apps[app]["current_session_seconds"] = dur
 
     total_seconds = sum(a["total_seconds"] for a in apps.values())
@@ -428,49 +420,34 @@ def get_all_nighter_info() -> dict:
 # ---------------------------------------------------------------------------
 
 def get_weekly_trend() -> dict:
-    """7-day usage summary."""
+    """7-day usage summary, using the same local-day split as per-day queries."""
     now = _now()
-    sessions = db.get_weekly_sessions(_tz_name())
+    tz = _tz()
+    end_date = now.date()
+    start_date = end_date - timedelta(days=6)
+    window_start = day_start(start_date, tz)
+    window_end = day_start(end_date + timedelta(days=1), tz)
+    sessions = db.get_sessions_overlapping_range(window_start, window_end)
+    totals = accumulate_daily_totals(sessions, start_date, end_date, tz, now)
     weekday_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
     days = {}
-    for i in range(6, -1, -1):
-        day = now - timedelta(days=i)
-        day_key = day.strftime("%Y-%m-%d")
-        days[day_key] = {
-            "weekday": weekday_names[day.weekday()],
-            "total_seconds": 0,
-            "total_formatted": "0m",
-            "app_count": 0,
-            "total_opens": 0,
-            "top_app": None,
-            "apps": {},
+    for i in range(7):
+        d = start_date + timedelta(days=i)
+        t = totals[d]
+        top_app = max(t.apps, key=t.apps.get) if t.app_count else None
+        days[d.strftime("%Y-%m-%d")] = {
+            "weekday": weekday_names[d.weekday()],
+            "total_seconds": t.total_seconds,
+            "total_formatted": _fmt_duration(t.total_seconds),
+            "total_minutes": round(t.total_seconds / 60, 1),
+            "app_count": t.app_count,
+            "total_opens": t.total_opens,
+            "top_app": top_app,
         }
 
-    for s in sessions:
-        local_start = _to_local(s["start_ts"])
-        day_key = local_start.strftime("%Y-%m-%d")
-        if day_key not in days:
-            continue
-        app = s["app"]
-        dur = _session_duration_seconds(s)
-        d = days[day_key]
-        d["total_seconds"] += dur
-        d["total_opens"] += 1
-        if app not in d["apps"]:
-            d["apps"][app] = 0
-        d["apps"][app] += dur
-
-    for day_key, d in days.items():
-        d["total_formatted"] = _fmt_duration(d["total_seconds"])
-        d["total_minutes"] = round(d["total_seconds"] / 60, 1)
-        d["app_count"] = len(d["apps"])
-        if d["apps"]:
-            d["top_app"] = max(d["apps"], key=d["apps"].get)
-        del d["apps"]
-
     return {
-        "period": f"{(now - timedelta(days=6)).strftime('%m-%d')} ~ {now.strftime('%m-%d')}",
+        "period": f"{start_date.strftime('%m-%d')} ~ {end_date.strftime('%m-%d')}",
         "timezone": get_timezone_label(),
         "days": days,
     }
@@ -791,25 +768,25 @@ def daily_report() -> dict:
 
 def compare_days(date1: str, date2: str) -> dict:
     """Compare screen time between two dates (YYYY-MM-DD)."""
-    s1 = db.get_sessions_for_date(date1, _tz_name())
-    s2 = db.get_sessions_for_date(date2, _tz_name())
+    now = _now()
+    tz = _tz()
 
-    def _summarize(sessions):
-        total = sum(_session_duration_seconds(s) for s in sessions)
-        apps = {}
-        for s in sessions:
-            apps.setdefault(s["app"], 0)
-            apps[s["app"]] += _session_duration_seconds(s)
+    def _summarize(date_str: str):
+        d = datetime.strptime(date_str, "%Y-%m-%d").date()
+        window_start = day_start(d, tz)
+        window_end = day_start(d + timedelta(days=1), tz)
+        sessions = db.get_sessions_overlapping_range(window_start, window_end)
+        t = accumulate_daily_totals(sessions, d, d, tz, now)[d]
         return {
-            "total_seconds": total,
-            "total_formatted": _fmt_duration(total),
-            "session_count": len(sessions),
-            "app_count": len(apps),
-            "top_app": max(apps, key=apps.get) if apps else None,
+            "total_seconds": t.total_seconds,
+            "total_formatted": _fmt_duration(t.total_seconds),
+            "session_count": t.total_opens,
+            "app_count": t.app_count,
+            "top_app": max(t.apps, key=t.apps.get) if t.app_count else None,
         }
 
-    d1 = _summarize(s1)
-    d2 = _summarize(s2)
+    d1 = _summarize(date1)
+    d2 = _summarize(date2)
     diff = d1["total_seconds"] - d2["total_seconds"]
 
     return {
@@ -827,29 +804,21 @@ def compare_days(date1: str, date2: str) -> dict:
 
 def get_day_summary(date_str: str) -> dict:
     """Detailed summary for a specific date (YYYY-MM-DD) in configured timezone."""
-    sessions = db.get_sessions_for_date(date_str, _tz_name())
     now = _now()
+    tz = _tz()
+    target = datetime.strptime(date_str, "%Y-%m-%d").date()
+    window_start = day_start(target, tz)
+    window_end = day_start(target + timedelta(days=1), tz)
+    sessions = db.get_sessions_overlapping_range(window_start, window_end)
+    totals = accumulate_daily_totals(sessions, target, target, tz, now)[target]
 
-    apps: dict[str, int] = {}
     hourly: dict[int, dict] = {h: {"total_seconds": 0, "apps": {}} for h in range(24)}
-
-    target_date = datetime.strptime(date_str, "%Y-%m-%d")
-    day_start = target_date.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=_tz())
-    day_end = day_start + timedelta(days=1)
-
     for s in sessions:
+        clipped = clip_session(s, window_start, window_end, now)
+        if clipped is None:
+            continue
+        start, end = clipped
         app = s["app"]
-
-        # Clip to day boundaries for cross-midnight sessions
-        start = _to_local(s["start_ts"])
-        end = _to_local(s["end_ts"]) if s["end_ts"] else now
-        start = max(start, day_start)
-        end = min(end, day_end)
-
-        dur = max(0, int((end - start).total_seconds()))
-        apps[app] = apps.get(app, 0) + dur
-
-        # Distribute seconds across hours (clipped)
         current = start
         while current < end:
             h = current.hour
@@ -861,10 +830,11 @@ def get_day_summary(date_str: str) -> dict:
                 hourly[h]["apps"][app] = hourly[h]["apps"].get(app, 0) + secs
             current = slot_end
 
-    total_seconds = sum(apps.values())
-
+    total_seconds = totals.total_seconds
     app_list = []
-    for name, secs in sorted(apps.items(), key=lambda x: x[1], reverse=True):
+    for name, secs in sorted(totals.apps.items(), key=lambda x: x[1], reverse=True):
+        if secs <= 0:
+            continue
         app_list.append({
             "app": name,
             "total_seconds": secs,
@@ -876,7 +846,7 @@ def get_day_summary(date_str: str) -> dict:
         "date": date_str,
         "total_seconds": total_seconds,
         "total_formatted": _fmt_duration(total_seconds),
-        "app_count": len(apps),
+        "app_count": totals.app_count,
         "apps": app_list,
         "hourly": {str(h): data for h, data in hourly.items()},
     }
@@ -887,18 +857,24 @@ def get_day_summary(date_str: str) -> dict:
 # ---------------------------------------------------------------------------
 
 def get_month_overview(year: int, month: int) -> dict:
-    """Per-day totals for a given month — uses SQL aggregation for speed."""
+    """Per-day totals for a given month, using the same local-day split as weekly."""
+    now = _now()
+    tz = _tz()
     num_days = calendar.monthrange(year, month)[1]
-    days: dict[str, dict] = {}
-    for d in range(1, num_days + 1):
-        days[str(d)] = {"total_seconds": 0, "has_data": False}
+    start_d = date(year, month, 1)
+    end_d = date(year, month, num_days)
+    window_start = day_start(start_d, tz)
+    window_end = day_start(end_d + timedelta(days=1), tz)
+    sessions = db.get_sessions_overlapping_range(window_start, window_end)
+    totals = accumulate_daily_totals(sessions, start_d, end_d, tz, now)
 
-    rows = db.get_month_day_totals(year, month, _tz_name())
-    for r in rows:
-        day_key = str(r["day"])
-        if day_key in days:
-            days[day_key]["total_seconds"] = r["total_seconds"]
-            days[day_key]["has_data"] = r["total_seconds"] > 0
+    days: dict[str, dict] = {}
+    for day_num in range(1, num_days + 1):
+        t = totals[date(year, month, day_num)]
+        days[str(day_num)] = {
+            "total_seconds": t.total_seconds,
+            "has_data": t.total_seconds > 0,
+        }
 
     return {"year": year, "month": month, "days": days}
 
