@@ -41,3 +41,23 @@ class ParseYearMonthTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+from datetime import datetime, timedelta
+
+from src.dates import has_nearby_timestamp
+
+
+class NearbyTimestampTests(unittest.TestCase):
+    def test_finds_match_within_two_seconds(self):
+        t0 = datetime(2026, 8, 2, 11, 36, 32)
+        times = [t0, t0 + timedelta(seconds=5)]
+        self.assertTrue(has_nearby_timestamp(t0 + timedelta(seconds=1), times))
+
+    def test_rejects_farther_than_window(self):
+        t0 = datetime(2026, 8, 2, 11, 36, 32)
+        times = [t0]
+        self.assertFalse(has_nearby_timestamp(t0 + timedelta(seconds=2), times))
+
+    def test_empty(self):
+        self.assertFalse(has_nearby_timestamp(datetime(2026, 1, 1), []))

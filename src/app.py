@@ -8,7 +8,7 @@ from mcp.server.fastmcp import FastMCP
 
 from src.config import PORT, get_current_timezone, get_timezone_offset, get_timezone_label
 from src import models
-from src.dates import InvalidDateError
+from src.dates import InvalidDateError, has_nearby_timestamp
 from src.dashboard import render_dashboard
 from src.notify import send_telegram_notification
 
@@ -165,72 +165,50 @@ async def compare_signals(request: Request) -> HTMLResponse:
         "-------------------------|-------------|----------------------|------",
     ]
 
-    # Build timeline for comparison
-    prev_toggle = {}  # app -> last toggle timestamp
-    prev_oc = {}      # app -> last open/close timestamp + type
+    # Index timestamps per app so matching is O(n log n), not O(n^2).
+    oc_ts_by_app = {}
+    toggle_ts_by_app = {}
+    for r in rows:
+        app = r["value"] or "?"
+        if r["ts"] is None:
+            continue
+        if r["type"] in ("app_open", "app_close"):
+            oc_ts_by_app.setdefault(app, []).append(r["ts"])
+        elif r["type"] == "app_toggle":
+            toggle_ts_by_app.setdefault(app, []).append(r["ts"])
+    for lst in oc_ts_by_app.values():
+        lst.sort()
+    for lst in toggle_ts_by_app.values():
+        lst.sort()
+
+    other_toggles = sum(1 for r in rows if r["type"] == "app_toggle" and r["value"] not in oc_apps)
 
     for r in rows:
+        app = r["value"] or "?"
+        etype = r["type"]
+        # Timeline focuses on apps that have open/close data.
+        if app not in oc_apps:
+            continue
         if r["ts"]:
             local_ts = r["ts"].astimezone(tz)
             ts = local_ts.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
         else:
             ts = "?"
-        app = r["value"] or "?"
-        etype = r["type"]
-
-        note = ""
 
         if etype == "app_toggle":
-            # Check if there's a matching open/close nearby
-            if app in oc_apps:
-                tag = "[toggle] "
-                # Look for nearby open/close within 2 seconds
-                matched = False
-                for r2 in rows:
-                    if r2["type"] in ("app_open", "app_close") and r2["value"] == app:
-                        diff = abs((r["ts"] - r2["ts"]).total_seconds())
-                        if diff < 2:
-                            matched = True
-                            break
-                if not matched:
-                    note = "⚠ toggle 无对应 open/close"
-                else:
-                    note = "✓"
-            else:
-                tag = "[toggle] "
-                note = "(无对比数据)"
-
+            tag = "[toggle] "
+            matched = has_nearby_timestamp(r["ts"], oc_ts_by_app.get(app, []))
+            note = "✓" if matched else "⚠ toggle 无对应 open/close"
             lines.append(f"{ts} | {tag:11s} | {app:20s} | {note}")
-
         elif etype == "app_open":
             tag = "[open]   "
-            # Check for matching toggle nearby
-            matched = False
-            for r2 in rows:
-                if r2["type"] == "app_toggle" and r2["value"] == app:
-                    diff = abs((r["ts"] - r2["ts"]).total_seconds())
-                    if diff < 2:
-                        matched = True
-                        break
-            if not matched:
-                note = "⚠ open 无对应 toggle（自动化漏报？）"
-            else:
-                note = "✓"
+            matched = has_nearby_timestamp(r["ts"], toggle_ts_by_app.get(app, []))
+            note = "✓" if matched else "⚠ open 无对应 toggle（自动化漏报？）"
             lines.append(f"{ts} | {tag:11s} | {app:20s} | {note}")
-
         elif etype == "app_close":
             tag = "[close]  "
-            matched = False
-            for r2 in rows:
-                if r2["type"] == "app_toggle" and r2["value"] == app:
-                    diff = abs((r["ts"] - r2["ts"]).total_seconds())
-                    if diff < 2:
-                        matched = True
-                        break
-            if not matched:
-                note = "⚠ close 无对应 toggle（toggle 漏了？）"
-            else:
-                note = "✓"
+            matched = has_nearby_timestamp(r["ts"], toggle_ts_by_app.get(app, []))
+            note = "✓" if matched else "⚠ close 无对应 toggle（toggle 漏了？）"
             lines.append(f"{ts} | {tag:11s} | {app:20s} | {note}")
 
     # Summary
@@ -244,6 +222,8 @@ async def compare_signals(request: Request) -> HTMLResponse:
     lines.append(f"open 信号总数: {len(opens)}")
     lines.append(f"close 信号总数: {len(closes)}")
     lines.append(f"open + close 总数: {len(opens) + len(closes)}")
+    if other_toggles:
+        lines.append(f"其他 app 的 toggle（无 open/close，未列入时间线）: {other_toggles}")
     lines.append("")
     lines.append("如果 toggle 数 ≈ open+close → toggle 没漏，问题在逻辑判断")
     lines.append("如果 toggle 数 < open+close → toggle 有信号丢失")
