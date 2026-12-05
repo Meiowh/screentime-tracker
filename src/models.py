@@ -9,6 +9,7 @@ from src.config import (
 )
 from src import db
 from src.day_totals import accumulate_daily_totals, clip_session, day_start
+from src.dates import parse_iso_date, parse_year_month
 
 
 def _tz():
@@ -835,7 +836,7 @@ def get_day_summary(date_str: str) -> dict:
     """Detailed summary for a specific date (YYYY-MM-DD) in configured timezone."""
     now = _now()
     tz = _tz()
-    target = datetime.strptime(date_str, "%Y-%m-%d").date()
+    target = parse_iso_date(date_str)
     window_start = day_start(target, tz)
     window_end = day_start(target + timedelta(days=1), tz)
     sessions = db.get_sessions_overlapping_range(window_start, window_end)
@@ -890,6 +891,7 @@ def get_month_overview(year: int, month: int) -> dict:
     """Per-day totals for a given month, using the same local-day split as weekly."""
     now = _now()
     tz = _tz()
+    year, month = parse_year_month(year, month)
     num_days = calendar.monthrange(year, month)[1]
     start_d = date(year, month, 1)
     end_d = date(year, month, num_days)

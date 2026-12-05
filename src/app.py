@@ -8,6 +8,7 @@ from mcp.server.fastmcp import FastMCP
 
 from src.config import PORT, get_current_timezone, get_timezone_offset, get_timezone_label
 from src import models
+from src.dates import InvalidDateError
 from src.dashboard import render_dashboard
 from src.notify import send_telegram_notification
 
@@ -137,21 +138,27 @@ async def close_app(request: Request) -> JSONResponse:
 async def compare_signals(request: Request) -> HTMLResponse:
     """Compare toggle events vs open/close events to find discrepancies."""
     from src.db import get_cursor
+    try:
+        days = int(request.query_params.get("days") or 3)
+    except ValueError:
+        days = 3
+    days = max(1, min(days, 400))
+    tz = get_current_timezone()
     with get_cursor() as cur:
         cur.execute("""
             SELECT type, value, ts
             FROM events
             WHERE type IN ('app_toggle', 'app_open', 'app_close')
-              AND ts >= NOW() - INTERVAL '3 days'
+              AND ts >= NOW() - make_interval(days => %s)
             ORDER BY ts
-        """)
+        """, (days,))
         rows = [dict(r) for r in cur.fetchall()]
 
     # Filter to only apps that have open/close data
     oc_apps = set(r["value"] for r in rows if r["type"] in ("app_open", "app_close"))
 
     lines = [
-        "=== Toggle vs Open/Close 对比 (最近3天) ===",
+        f"=== Toggle vs Open/Close 对比 (最近{days}天, {get_timezone_label()}) ===",
         f"有 open/close 数据的 app: {', '.join(sorted(oc_apps)) if oc_apps else '无'}",
         "",
         "时间                     | 类型        | App                  | 备注",
@@ -163,7 +170,11 @@ async def compare_signals(request: Request) -> HTMLResponse:
     prev_oc = {}      # app -> last open/close timestamp + type
 
     for r in rows:
-        ts = r["ts"].strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] if r["ts"] else "?"
+        if r["ts"]:
+            local_ts = r["ts"].astimezone(tz)
+            ts = local_ts.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        else:
+            ts = "?"
         app = r["value"] or "?"
         etype = r["type"]
 
@@ -260,21 +271,33 @@ async def location_history_api(request: Request) -> JSONResponse:
 @mcp.custom_route("/api/screentime/day/{date}", methods=["GET"])
 async def day_summary_api(request: Request) -> JSONResponse:
     date_str = request.path_params["date"]
-    return JSONResponse(models.get_day_summary(date_str))
+    try:
+        return JSONResponse(models.get_day_summary(date_str))
+    except InvalidDateError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
 
 
 @mcp.custom_route("/api/screentime/month/{year}/{month}", methods=["GET"])
 async def month_overview_api(request: Request) -> JSONResponse:
-    year = int(request.path_params["year"])
-    month = int(request.path_params["month"])
-    return JSONResponse(models.get_month_overview(year, month))
+    try:
+        year = int(request.path_params["year"])
+        month = int(request.path_params["month"])
+    except (TypeError, ValueError):
+        return JSONResponse({"error": "Invalid year/month; expected numbers, month 1-12"}, status_code=400)
+    try:
+        return JSONResponse(models.get_month_overview(year, month))
+    except InvalidDateError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
 
 
 @mcp.custom_route("/api/screentime/compare/{date1}/{date2}", methods=["GET"])
 async def compare_days_api(request: Request) -> JSONResponse:
     date1 = request.path_params["date1"]
     date2 = request.path_params["date2"]
-    return JSONResponse(models.compare_days(date1, date2))
+    try:
+        return JSONResponse(models.compare_days(date1, date2))
+    except InvalidDateError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
 
 
 @mcp.custom_route("/api/history/delete/{event_id}", methods=["GET", "DELETE"])
@@ -625,7 +648,10 @@ def get_day_screentime(date: str) -> str:
     Args:
         date: Date in YYYY-MM-DD format, e.g. "2026-03-29" for yesterday
     """
-    return json.dumps(models.get_day_summary(date), ensure_ascii=False, indent=2, default=str)
+    try:
+        return json.dumps(models.get_day_summary(date), ensure_ascii=False, indent=2, default=str)
+    except InvalidDateError as e:
+        return json.dumps({"error": str(e)}, ensure_ascii=False)
 
 
 @mcp.tool()
@@ -636,4 +662,7 @@ def compare_days(date1: str, date2: str) -> str:
         date1: First date in YYYY-MM-DD format
         date2: Second date in YYYY-MM-DD format
     """
-    return json.dumps(models.compare_days(date1, date2), ensure_ascii=False, indent=2, default=str)
+    try:
+        return json.dumps(models.compare_days(date1, date2), ensure_ascii=False, indent=2, default=str)
+    except InvalidDateError as e:
+        return json.dumps({"error": str(e)}, ensure_ascii=False)
