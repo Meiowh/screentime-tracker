@@ -116,9 +116,17 @@ async def toggle(request: Request) -> JSONResponse:
 
 # --- Open/Close observation endpoints (parallel data collection, no logic changes) ---
 
+def _clean_app_name(raw: str) -> str:
+    """App names come from a URL path: Starlette already percent-decodes it
+    ('Grok%20Bot' -> 'Grok Bot'); only trim stray whitespace here."""
+    return (raw or "").strip()
+
+
 @mcp.custom_route("/api/screentime/open/{app_name}", methods=["GET"])
 async def open_app(request: Request) -> JSONResponse:
-    app_name = request.path_params["app_name"]
+    app_name = _clean_app_name(request.path_params["app_name"])
+    if not app_name:
+        return JSONResponse({"error": "app name is empty"}, status_code=400)
     from src.db import insert_event
     ev = insert_event("app_open", value=app_name)
     return JSONResponse({"event": "app_open", "app": app_name, "id": ev["id"], "ts": str(ev["ts"])})
@@ -126,7 +134,9 @@ async def open_app(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/api/screentime/close/{app_name}", methods=["GET"])
 async def close_app(request: Request) -> JSONResponse:
-    app_name = request.path_params["app_name"]
+    app_name = _clean_app_name(request.path_params["app_name"])
+    if not app_name:
+        return JSONResponse({"error": "app name is empty"}, status_code=400)
     from src.db import insert_event
     ev = insert_event("app_close", value=app_name)
     return JSONResponse({"event": "app_close", "app": app_name, "id": ev["id"], "ts": str(ev["ts"])})
@@ -152,6 +162,23 @@ async def export_table(request: Request) -> JSONResponse:
     rows = export_rows(table, after_id, limit)
     nxt = rows[-1]["id"] if len(rows) == limit else None
     return JSONResponse({"table": table, "count": len(rows), "next_after_id": nxt, "rows": rows})
+
+
+@mcp.custom_route("/api/debug/rebuild_report", methods=["GET"])
+async def rebuild_report(request: Request) -> JSONResponse:
+    """Read-only: the stored reports of the open/close session rebuild."""
+    from src.db import get_setting
+    out = {}
+    for name, key in (("applied_at", "rebuild_openclose_applied"),
+                      ("report", "rebuild_openclose_report"),
+                      ("dryrun", "rebuild_openclose_dryrun"),
+                      ("undo", "rebuild_openclose_undo")):
+        raw = get_setting(key, "")
+        try:
+            out[name] = json.loads(raw) if raw.startswith("{") else (raw or None)
+        except ValueError:
+            out[name] = raw
+    return JSONResponse(out)
 
 
 # --- Comparison page: toggle vs open/close ---

@@ -1,5 +1,6 @@
 """Screen Time Tracker v3 — Entry point."""
 
+import os
 import threading
 import time
 
@@ -27,8 +28,22 @@ def background_sleep_checker():
         time.sleep(3600)  # Sleep 1 hour
 
 
+def maybe_run_rebuild():
+    """One-off maintenance: REBUILD_OPENCLOSE=dryrun|apply|undo (see src/rebuild_db.py)."""
+    mode = os.environ.get("REBUILD_OPENCLOSE", "").strip()
+    if not mode:
+        return
+    try:
+        from src import rebuild_db
+        result = rebuild_db.run(mode)
+        print(f"[rebuild] mode={mode} done: {str(result)[:1500]}")
+    except Exception as e:
+        print(f"[rebuild] mode={mode} FAILED: {e}")
+
+
 if __name__ == "__main__":
     init_db()
+    maybe_run_rebuild()
 
     # Start background sleep checker thread
     checker = threading.Thread(target=background_sleep_checker, daemon=True)
